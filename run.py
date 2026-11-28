@@ -19,6 +19,9 @@ from assistant.audio.tts import speak                   # text to speech (for ou
 from assistant.llm.ollama_wrapper import PersistentLLM  # import the Ollama LLM
 from assistant.audio.utils import beep                  # create beep sounds
 
+import traceback
+from assistant.audio.stt import listen, init_sst, close as close_stt
+
 ROOT = Path(__file__).resolve().parent
 
 def get_random_line(profile, category, default):
@@ -253,6 +256,19 @@ def main():
         speak(replace_nicknames_tts(response,profile),profile)
 
 if __name__ == "__main__":
-    main()
+    exit_code = 0
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("\nGoodbye!")
+    except Exception:
+        traceback.print_exc()
+        exit_code = 1
+    finally:
+        close_stt()
+    sys.stdout.flush()
+    sys.stderr.flush()
+    # Exit right away: PortAudio's own cleanup can hang on a stalled stream.
+    os._exit(exit_code)
 
 

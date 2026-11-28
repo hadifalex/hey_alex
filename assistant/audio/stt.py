@@ -7,9 +7,15 @@
 #   3. the system default input device
 # Run mic_check.py to see the available devices.
 #
-# Sample rate: the Vosk model was trained on 16000 Hz audio, so that is tried first.
-# Some microphones (e.g. many USB ones on a Raspberry Pi) refuse 16000 Hz; for those
-# the microphone's own native rate is used instead, and Vosk resamples internally.
+# How it works:
+#   * The microphone stream is opened once, the first time listen() is called, and
+#     kept open. Audio is only kept while listen() is running; the rest is dropped
+#     immediately. (Opening and closing the stream for every question is fragile
+#     with USB audio on Linux.)
+#   * If the stream stops delivering audio, it is reopened automatically.
+#   * Sample rate: the Vosk model was trained on 16000 Hz audio, so that is tried
+#     first. Some microphones (many USB ones on a Raspberry Pi) refuse 16000 Hz; for
+#     those the microphone's own native rate is used, and Vosk resamples internally.
 
 from vosk import SetLogLevel
 SetLogLevel(-1)
@@ -17,6 +23,7 @@ SetLogLevel(-1)
 import json
 import os
 import queue
+import threading
 import time
 from pathlib import Path
 
@@ -31,10 +38,17 @@ CONFIG_PATH = ROOT / "config" / "audio.yaml"
 PREFERRED_SAMPLERATE = 16000    # what the Vosk model was trained on
 BLOCK_SECONDS = 0.25            # length of each chunk of audio we process
 MAX_UTTERANCE_S = 15            # force a result if end-of-speech is never detected (noisy room)
+POLL_S = 1.0                    # how often listen() checks whether audio is arriving
+STALL_POLLS = 3                 # this many silent polls in a row = the stream has stalled
+MAX_RESTARTS = 3                # how often one listen() may reopen a stalled stream
 
 model = None                    # initialised by init_sst()
 q = queue.Queue()
-_working_rate = None            # remembered after the first successful open
+
+_stream = None                  # the open microphone stream (kept between calls)
+_stream_rate = None
+_working_rate = None            # sample rate that worked last time
+_listening = False              # audio is only queued while this is True
 
 
 def _input_device():
@@ -80,13 +94,15 @@ def init_sst(diagnostic: bool = False):
 
 def callback(indata, frames, time_info, status):
     """Called by sounddevice for every block of microphone audio."""
+    if not _listening:
+        return                      # not listening: drop the audio immediately
     if status:
         print(status)
     q.put(bytes(indata))
 
 
 def _drain_queue():
-    """Throw away audio left over from the previous listen()."""
+    """Throw away audio left over from earlier."""
     try:
         while True:
             q.get_nowait()
@@ -96,8 +112,8 @@ def _drain_queue():
 
 def _open_stream(device):
     """
-    Open the microphone, at 16000 Hz if it allows it, otherwise at its native rate.
-    Returns (stream, samplerate).
+    Create the microphone stream, at 16000 Hz if it allows it, otherwise at its
+    native rate. Returns (stream, samplerate); the stream is not started yet.
     """
     global _working_rate
 
@@ -140,30 +156,86 @@ def _open_stream(device):
     )
 
 
+def _start_stream(device):
+    global _stream, _stream_rate
+    stream, rate = _open_stream(device)
+    stream.start()
+    _stream, _stream_rate = stream, rate
+    return rate
+
+
+def _close_stream():
+    """Stop and close the microphone stream, never blocking for more than a couple of seconds."""
+    global _stream, _stream_rate
+    stream, _stream, _stream_rate = _stream, None, None
+    if stream is None:
+        return
+
+    def _shutdown():
+        try:
+            stream.abort()
+            stream.close()
+        except Exception:
+            pass
+
+    worker = threading.Thread(target=_shutdown, daemon=True)
+    worker.start()
+    worker.join(timeout=2)      # a stalled stream can hang in here; don't wait for it
+
+
+def _ensure_stream(device):
+    """Make sure the microphone stream is running. Returns its sample rate."""
+    if _stream is not None and _stream.active:
+        return _stream_rate
+    _close_stream()
+    return _start_stream(device)
+
+
+def close():
+    """Release the microphone. Call this when the program is finishing."""
+    _close_stream()
+
+
 def listen() -> str:
     """Capture audio and return the recognised text ('' if nothing was understood)."""
+    global _listening
+
     if model is None:
         raise RuntimeError("STT model not initialised. Call init_sst() first.")
 
     device = _input_device()
-    _drain_queue()
-    stream, rate = _open_stream(device)
+    rate = _ensure_stream(device)
     rec = KaldiRecognizer(model, rate)
 
-    with stream:
+    _drain_queue()
+    _listening = True
+    try:
         print("Listening...")
-        warned = False
+        idle_polls = 0
+        restarts = 0
         speech_started = None
 
         while True:
             try:
-                data = q.get(timeout=1)
+                data = q.get(timeout=POLL_S)
             except queue.Empty:
-                if not warned:
-                    print("[STT] No audio is arriving from the microphone. "
-                          "Wrong device? Run mic_check.py.")
-                    warned = True
+                idle_polls += 1
+                if idle_polls >= STALL_POLLS:
+                    idle_polls = 0
+                    if restarts < MAX_RESTARTS:
+                        restarts += 1
+                        print("[STT] No audio is arriving from the microphone; reopening it...")
+                        _close_stream()
+                        rate = _start_stream(device)
+                        rec = KaldiRecognizer(model, rate)
+                        speech_started = None
+                        _drain_queue()
+                    elif restarts == MAX_RESTARTS:
+                        restarts += 1
+                        print("[STT] Still no audio. Wrong device, or the microphone was unplugged? "
+                              "Run mic_check.py.")
                 continue
+            idle_polls = 0
 
             # normal end of utterance (Vosk detected silence after speech)
             if rec.AcceptWaveform(data):
@@ -175,3 +247,5 @@ def listen() -> str:
                     speech_started = time.time()
             elif time.time() - speech_started > MAX_UTTERANCE_S:
                 return json.loads(rec.FinalResult()).get("text", "")
+    finally:
+        _listening = False
