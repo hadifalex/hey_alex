@@ -49,6 +49,8 @@ _stream = None                  # the open microphone stream (kept between calls
 _stream_rate = None
 _working_rate = None            # sample rate that worked last time
 _listening = False              # audio is only queued while this is True
+_diagnostic = False             # set by init_sst(); enables extra messages
+_overflow_count = 0             # audio glitches (dropped audio) seen while listening
 
 
 def _input_device():
@@ -71,7 +73,8 @@ def _input_device():
 
 
 def init_sst(diagnostic: bool = False):
-    global model
+    global model, _diagnostic
+    _diagnostic = diagnostic
 
     if diagnostic:
         SetLogLevel(0)
@@ -94,10 +97,13 @@ def init_sst(diagnostic: bool = False):
 
 def callback(indata, frames, time_info, status):
     """Called by sounddevice for every block of microphone audio."""
+    global _overflow_count
     if not _listening:
         return                      # not listening: drop the audio immediately
     if status:
-        print(status)
+        # Count glitches instead of printing: slow output inside the audio callback
+        # makes overflows worse. They are reported after listening (diagnostic mode).
+        _overflow_count += 1
     q.put(bytes(indata))
 
 
@@ -137,6 +143,7 @@ def _open_stream(device):
                 dtype="int16",
                 channels=1,
                 device=device,
+                latency="high",         # bigger buffer: far fewer dropped chunks on a busy Pi
                 callback=callback,
             )
         except Exception as e:
@@ -198,7 +205,7 @@ def close():
 
 def listen() -> str:
     """Capture audio and return the recognised text ('' if nothing was understood)."""
-    global _listening
+    global _listening, _overflow_count
 
     if model is None:
         raise RuntimeError("STT model not initialised. Call init_sst() first.")
@@ -208,6 +215,7 @@ def listen() -> str:
     rec = KaldiRecognizer(model, rate)
 
     _drain_queue()
+    _overflow_count = 0
     _listening = True
     try:
         print("Listening...")
@@ -249,3 +257,6 @@ def listen() -> str:
                 return json.loads(rec.FinalResult()).get("text", "")
     finally:
         _listening = False
+        if _diagnostic and _overflow_count:
+            print(f"[STT] {_overflow_count} audio glitch(es) (input overflow) while listening. "
+                  "The Pi may be overloaded: check free -h / top.")
