@@ -1,7 +1,48 @@
-from typing import List
+import json
+import re
+from typing import Iterator, List, Tuple
 
 import requests
 
+
+# ---------------------------------------------------------------------------
+# Cutting a streamed reply into sentences
+# ---------------------------------------------------------------------------
+
+_ABBREVIATIONS = {"mr", "mrs", "ms", "dr", "st", "vs", "e.g", "i.e"}
+_BOUNDARY = re.compile(r"([.!?]+[\"')\]]*)\s+")     # sentence end followed by whitespace
+_LAST_WORD = re.compile(r"(\w+(?:\.\w+)*)$")
+
+
+def split_sentences(buffer: str) -> Tuple[List[str], str]:
+    """
+    Split text that is still arriving into (finished sentences, unfinished remainder).
+
+    A sentence counts as finished once its end mark (. ! ?) is followed by whitespace,
+    which means the next word has started. Common abbreviations ("Dr."), initials
+    ("J. K.") and list numbers ("1.") are not treated as sentence ends.
+    """
+    sentences = []
+    start = 0
+    for match in _BOUNDARY.finditer(buffer):
+        if match.group(1) == ".":
+            last = _LAST_WORD.search(buffer[start:match.start(1)])
+            if last:
+                word = last.group(1)
+                if (word.lower() in _ABBREVIATIONS
+                        or word.isdigit()
+                        or (len(word) == 1 and word.isupper())):
+                    continue
+        sentence = buffer[start:match.end(1)].strip()
+        if sentence:
+            sentences.append(sentence)
+        start = match.end()
+    return sentences, buffer[start:]
+
+
+# ---------------------------------------------------------------------------
+# The LLM wrapper
+# ---------------------------------------------------------------------------
 
 class PersistentLLM:
     """Thin wrapper around a local Ollama server that remembers the conversation."""
@@ -33,6 +74,8 @@ class PersistentLLM:
 
         print(f"[LLM] Connected to Ollama model '{self.model_name}'")
 
+    # -- helpers ------------------------------------------------------------
+
     def warm_up(self):
         """Load the model into memory now, so the first real question is fast."""
         try:
@@ -61,15 +104,8 @@ class PersistentLLM:
                 messages.append({"role": "assistant", "content": str(assistant)})
         return messages
 
-    def generate(self, user_text: str, profile: dict = None, n_memory: int = 20) -> str:
-        """
-        Ask the model for a reply.
-
-        :param n_memory: how many of the most recent messages to send as context
-                         (20 messages = about 10 back-and-forth exchanges).
-                         n_memory=0 makes it a one-shot question: no history is sent
-                         and nothing is saved to memory.
-        """
+    def _prepare(self, user_text: str, profile: dict, n_memory: int, stream: bool):
+        """Build the request. Returns (payload, one_shot)."""
         system_prompt = (profile or {}).get("system_prompt", self.system_prompt)
         one_shot = n_memory <= 0
         history = [] if one_shot else self.memory[-n_memory:]
@@ -82,35 +118,96 @@ class PersistentLLM:
                 *history,
                 {"role": "user", "content": user_text},
             ],
-            "stream": False,
+            "stream": stream,
             "keep_alive": self.keep_alive,
         }
         if self.options:
             payload["options"] = self.options
+        return payload, one_shot
+
+    def _remember(self, user_text: str, response: str):
+        self.memory.append({"role": "user", "content": user_text})
+        self.memory.append({"role": "assistant", "content": response})
+        self.memory = self.memory[-self.max_memory:]
+
+    def _error_reply(self, error: Exception) -> str:
+        """Print the technical problem for the developer; return a line Alex can say."""
+        if isinstance(error, requests.exceptions.ConnectionError):
+            print("[LLM] Can't reach Ollama at localhost:11434. Is it running?")
+            return "Hmm, my brain isn't answering right now."
+        if isinstance(error, requests.exceptions.Timeout):
+            print(f"[LLM] No answer after {self.timeout}s.")
+            return "Sorry, I took too long thinking about that one."
+        if isinstance(error, requests.exceptions.HTTPError):
+            print(f"[LLM] Ollama returned an error: {error}")
+            print(f"[LLM] Is the model installed? Try: ollama pull {self.model_name}")
+            return "Hmm, something went wrong in my head."
+        print(f"[LLM] Unexpected problem: {error!r}")
+        return "Hmm, something went wrong in my head."
+
+    # -- asking the model ----------------------------------------------------
+
+    def generate(self, user_text: str, profile: dict = None, n_memory: int = 20) -> str:
+        """
+        Ask the model for a reply and return it once it is complete.
+
+        :param n_memory: how many of the most recent messages to send as context
+                         (20 messages = about 10 back-and-forth exchanges).
+                         n_memory=0 makes it a one-shot question: no history is sent
+                         and nothing is saved to memory.
+        """
+        payload, one_shot = self._prepare(user_text, profile, n_memory, stream=False)
 
         try:
             r = requests.post(self.url, json=payload, timeout=(5, self.timeout))
             r.raise_for_status()
             response = r.json()["message"]["content"].strip()
+        except (requests.exceptions.RequestException, KeyError, ValueError) as e:
+            return self._error_reply(e)
 
-        except requests.exceptions.ConnectionError:
-            print("[LLM] Can't reach Ollama at localhost:11434. Is it running?")
-            return "Hmm, my brain isn't answering right now."
-        except requests.exceptions.Timeout:
-            print(f"[LLM] No answer after {self.timeout}s.")
-            return "Sorry, I took too long thinking about that one."
-        except requests.exceptions.HTTPError as e:
-            print(f"[LLM] Ollama returned an error: {e}")
-            print(f"[LLM] Is the model installed? Try: ollama pull {self.model_name}")
-            return "Hmm, something went wrong in my head."
-        except (KeyError, ValueError) as e:
-            print(f"[LLM] Unexpected reply from Ollama: {e}")
-            return "Hmm, something went wrong in my head."
-
-        # update memory (only for normal questions, and only when it worked)
         if not one_shot:
-            self.memory.append({"role": "user", "content": user_text})
-            self.memory.append({"role": "assistant", "content": response})
-            self.memory = self.memory[-self.max_memory:]
-
+            self._remember(user_text, response)
         return response
+
+    def generate_stream(self, user_text: str, profile: dict = None, n_memory: int = 20) -> Iterator[str]:
+        """
+        Like generate(), but yields the reply one finished sentence at a time while the
+        model is still writing, so Alex can start talking after the first sentence.
+        The complete reply is saved to memory once the stream has been fully consumed.
+        If something goes wrong, a single in-character fallback line is yielded instead.
+        """
+        payload, one_shot = self._prepare(user_text, profile, n_memory, stream=True)
+
+        pieces = []         # everything the model wrote (for memory)
+        buffer = ""         # text that is not yet a finished sentence
+
+        try:
+            with requests.post(self.url, json=payload, timeout=(5, self.timeout), stream=True) as r:
+                r.raise_for_status()
+                for line in r.iter_lines():
+                    if not line:
+                        continue
+                    data = json.loads(line)
+                    if "error" in data:
+                        raise ValueError(data["error"])
+
+                    chunk = (data.get("message") or {}).get("content", "")
+                    if chunk:
+                        pieces.append(chunk)
+                        buffer += chunk
+                        sentences, buffer = split_sentences(buffer)
+                        yield from sentences
+
+                    if data.get("done"):
+                        break
+        except (requests.exceptions.RequestException, KeyError, ValueError) as e:
+            yield self._error_reply(e)
+            return
+
+        tail = buffer.strip()
+        if tail:
+            yield tail
+
+        response = "".join(pieces).strip()
+        if response and not one_shot:
+            self._remember(user_text, response)

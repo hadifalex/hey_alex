@@ -7,6 +7,7 @@ import time
 import yaml
 import random
 import argparse
+import re
 from pathlib import Path
 
 import requests
@@ -18,6 +19,7 @@ from assistant.audio.stt import listen, init_sst        # speech to text (for in
 from assistant.audio.tts import speak                   # text to speech (for output)
 from assistant.llm.ollama_wrapper import PersistentLLM  # import the Ollama LLM
 from assistant.audio.utils import beep                  # create beep sounds
+from assistant.logic.router import handle_stream        # creating a streaming effect to minimise delay between token generation and audio output.
 
 import traceback
 from assistant.audio.stt import listen, init_sst, close as close_stt
@@ -109,6 +111,13 @@ def load_config(name: str) -> dict:
         return {}
     with open(path, "r") as f:
         return yaml.safe_load(f) or {}
+
+def clean_for_speech(text):
+    """Remove things a voice shouldn't read out: *stage directions*, markdown symbols, emojis."""
+    text = re.sub(r"\*[^*]*\*", "", text)                              # *laughs*
+    text = re.sub(r"[*_`#]", "", text)                                 # leftover markdown
+    text = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", "", text)   # emojis
+    return re.sub(r"\s+", " ", text).strip()
 
 def main():
 
