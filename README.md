@@ -12,6 +12,7 @@ Alex is built to run fully offline. This repo is public so you can check for you
 - With `no_internet: true` in the profile (the default), the only network calls in the code go to `localhost:11434`, the local Ollama server. The Wikipedia and weather code is switched off.
 - Audio is never written to disk. The conversation memory lives in RAM only and is gone when the program exits.
 - Alex has to listen to hear his wake word, so while "asleep" the microphone is still transcribing locally. Nothing from that is stored or sent anywhere.
+- While Alex is running, the microphone stream stays open. Audio is only processed while he is listening for you, and is dropped immediately at all other times (for example while he is speaking).
 - Internet is needed once, for setup (installing packages and downloading models). After that it can be disconnected. If you want a hard guarantee, block outbound traffic for the device or for Ollama. Some Ollama installs check for their own updates, so don't just assume.
 
 If you ever change your mind, setting `no_internet: false` in a profile enables Wikipedia and weather lookups. Those rules are less tested than the rest.
@@ -123,6 +124,37 @@ These are set per profile (under `commands:`) and can be spoken or typed. The de
 - waking (start engaging again): "hey Alex", "Alex", "wake up"
 - sleeping (stay on, but stop responding): "bye", "bye bye", "goodbye", "shut up", "be quiet"
 - quitting (stop the program): "quit", "exit"
+
+# Start automatically at boot (Linux / Raspberry Pi)
+
+To have Alex start by himself when the device is switched on, with no keyboard, screen or terminal needed, install him as a service. From the repo folder, as your normal user:
+
+```bash
+./install_service.sh <profile>        # e.g. ./install_service.sh bob
+```
+
+It sets up a systemd service that waits for Ollama, then runs `venv/bin/python run.py --profile <profile>`, and restarts him if he crashes. Saying "quit" or "exit" stops him until the next reboot. Handy commands:
+
+```bash
+systemctl status hey-alex            # is he running?
+sudo systemctl stop hey-alex         # stop him (do this before running run.py by hand,
+                                     # because two copies cannot share the microphone)
+sudo systemctl start hey-alex
+./install_service.sh --uninstall     # remove the service
+```
+
+**Privacy:** by default the service does *not* write Alex's console output (what he heard and said) to the system log. Only errors are logged. If something is wrong, reinstall with `./install_service.sh <profile> --debug` to keep the full output, look at it with `journalctl -u hey-alex -b --no-pager | tail -50`, and reinstall without `--debug` afterwards.
+
+# Sounds
+
+Alex uses short beeps to tell you what he is doing:
+
+- rising two-tone: he woke up
+- falling two-tone: he went to sleep (he listens, but only reacts to a wake word)
+- three descending beeps: he is shutting down
+- one short high blip: he has finished talking and is listening for you again
+
+The last one can be switched off with `ready_beep: false` in `config/audio.yaml`.
 
 # Troubleshooting
 

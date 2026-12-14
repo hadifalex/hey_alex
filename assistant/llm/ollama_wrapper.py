@@ -12,6 +12,13 @@ import requests
 _ABBREVIATIONS = {"mr", "mrs", "ms", "dr", "st", "vs", "e.g", "i.e"}
 _BOUNDARY = re.compile(r"([.!?]+[\"')\]]*)\s+")     # sentence end followed by whitespace
 _LAST_WORD = re.compile(r"(\w+(?:\.\w+)*)$")
+_CLAUSE = re.compile(r"([,;:])\s+")                  # a comma/semicolon/colon followed by a new word
+
+# A sentence that is still unfinished but already longer than CLAUSE_TRIGGER characters
+# is spoken in clauses: the first comma (or ; :) at least CLAUSE_MIN characters in ends
+# the first chunk. That way Alex starts talking sooner, and each chunk is short to speak.
+CLAUSE_TRIGGER = 70
+CLAUSE_MIN = 35
 
 
 def split_sentences(buffer: str) -> Tuple[List[str], str]:
@@ -21,6 +28,8 @@ def split_sentences(buffer: str) -> Tuple[List[str], str]:
     A sentence counts as finished once its end mark (. ! ?) is followed by whitespace,
     which means the next word has started. Common abbreviations ("Dr."), initials
     ("J. K.") and list numbers ("1.") are not treated as sentence ends.
+
+    A very long unfinished sentence is cut at a clause boundary (see CLAUSE_TRIGGER).
     """
     sentences = []
     start = 0
@@ -37,7 +46,18 @@ def split_sentences(buffer: str) -> Tuple[List[str], str]:
         if sentence:
             sentences.append(sentence)
         start = match.end()
-    return sentences, buffer[start:]
+
+    rest = buffer[start:]
+    while len(rest) > CLAUSE_TRIGGER:
+        clause = _CLAUSE.search(rest, CLAUSE_MIN)
+        if not clause:
+            break
+        chunk = rest[:clause.end(1)].strip()
+        if chunk:
+            sentences.append(chunk)
+        rest = rest[clause.end():]
+
+    return sentences, rest
 
 
 # ---------------------------------------------------------------------------

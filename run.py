@@ -129,7 +129,9 @@ def main():
     parser.add_argument("--text",action = "store_true",help="Use text input instead of microphone")     # you can load `run.py --text` to be in text mode (rather than listen mode)
     parser.add_argument("--diagnostic",action = "store_true",help="Show Vosk, Ollama, and Gin internal logs")
     
-    args = parser.parse_args()                                                                          # stores the arguments of the parser
+    args = parser.parse_args()    
+    
+    ready_beep = (not args.text) and load_config("audio").get("ready_beep", True)                                                                      # stores the arguments of the parser
 
     profile = load_profile(args.profile)                        # loads the desired profile
     assistant_name = profile.get("name","Assistant")            # extract the name of the assistant
@@ -183,6 +185,9 @@ def main():
     greeting = get_random_line(profile, "startup", "Hello there!")
     print(f"\n{assistant_name}: {greeting}\n")
     speak(replace_nicknames_tts(greeting, profile), profile)
+
+    if ready_beep:
+        beep(1200,0.08) # short blip. Effectively giving the "I'm done, your turn to speak now, human."
     
 
     #########################################################################
@@ -274,6 +279,9 @@ def main():
 
         if first_sentence:                                  # the model produced nothing
             speak("Hmm, I drew a blank on that one.", profile)
+
+        if ready_beep:
+            beep(1200,0.08) # short blip
 
         print(f"\n[TIME] TOTAL: {time.time() - start_total:.2f}s\n")
 

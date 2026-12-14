@@ -1,2 +1,3 @@
 # Step 1: rename this file to audio.yaml
 input_device: 0 # change this accordingly using `python mic_check.py`
+ready_beep: True  # change this to False if you do not like *Alex* giving you a beep after he's done responding.
