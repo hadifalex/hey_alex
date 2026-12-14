@@ -113,9 +113,10 @@ def load_config(name: str) -> dict:
         return yaml.safe_load(f) or {}
 
 def clean_for_speech(text):
-    """Remove things a voice shouldn't read out: *stage directions*, markdown symbols, emojis."""
-    text = re.sub(r"\*[^*]*\*", "", text)                              # *laughs*
-    text = re.sub(r"[*_`#]", "", text)                                 # leftover markdown
+    """Remove things a voice shouldn't read out: stage directions, markdown symbols, emojis."""
+    text = re.sub(r"^\s*\*[^*]+\*[\s,.!?:-]*", "", text)          # leading stage direction: "*laughs* ..."
+    text = re.sub(r"(?<=[.!?,])\s*\*[^*]+\*\s*$", "", text)       # trailing one: "... Nice one! *winks*"
+    text = re.sub(r"[*_`#]", "", text)                            # other markdown: keep the words
     text = re.sub(r"[\U0001F300-\U0001FAFF\u2600-\u27BF]", "", text)   # emojis
     return re.sub(r"\s+", " ", text).strip()
 
@@ -171,7 +172,9 @@ def main():
         model_name=llm_config.get("model", "llama3"),
         profile=profile,
         keep_alive=llm_config.get("keep_alive", "30m"),
-        options = llm_config.get("options"),
+        options=llm_config.get("options"),
+        clause_trigger=llm_config.get("clause_trigger", 110),
+        clause_min=llm_config.get("clause_min", 60),
     )
 
     
@@ -276,6 +279,8 @@ def main():
             spoken = clean_for_speech(replace_nicknames_tts(sentence, profile))
             if spoken:
                 speak(spoken, profile)
+            else:
+                print("   [nothing to say aloud for that line]")
 
         if first_sentence:                                  # the model produced nothing
             speak("Hmm, I drew a blank on that one.", profile)

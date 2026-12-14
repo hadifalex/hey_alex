@@ -16,12 +16,16 @@ _CLAUSE = re.compile(r"([,;:])\s+")                  # a comma/semicolon/colon f
 
 # A sentence that is still unfinished but already longer than CLAUSE_TRIGGER characters
 # is spoken in clauses: the first comma (or ; :) at least CLAUSE_MIN characters in ends
-# the first chunk. That way Alex starts talking sooner, and each chunk is short to speak.
-CLAUSE_TRIGGER = 70
-CLAUSE_MIN = 35
+# the first chunk. That way Alex starts talking sooner on very long sentences.
+# Cutting too eagerly makes speech sound chopped, so these are deliberately generous
+# (roughly 9 seconds of speech before cutting, first piece at least ~5 seconds).
+# Set the trigger to 0 to disable cutting at clauses completely.
+CLAUSE_TRIGGER = 110
+CLAUSE_MIN = 60
 
 
-def split_sentences(buffer: str) -> Tuple[List[str], str]:
+def split_sentences(buffer: str, clause_trigger: int = CLAUSE_TRIGGER,
+                    clause_min: int = CLAUSE_MIN) -> Tuple[List[str], str]:
     """
     Split text that is still arriving into (finished sentences, unfinished remainder).
 
@@ -29,7 +33,8 @@ def split_sentences(buffer: str) -> Tuple[List[str], str]:
     which means the next word has started. Common abbreviations ("Dr."), initials
     ("J. K.") and list numbers ("1.") are not treated as sentence ends.
 
-    A very long unfinished sentence is cut at a clause boundary (see CLAUSE_TRIGGER).
+    A very long unfinished sentence is cut at a clause boundary (see CLAUSE_TRIGGER),
+    but never in the middle of a *starred* passage.
     """
     sentences = []
     start = 0
@@ -48,9 +53,10 @@ def split_sentences(buffer: str) -> Tuple[List[str], str]:
         start = match.end()
 
     rest = buffer[start:]
-    while len(rest) > CLAUSE_TRIGGER:
-        clause = _CLAUSE.search(rest, CLAUSE_MIN)
-        if not clause:
+    while clause_trigger and len(rest) > clause_trigger:
+        clause = next((m for m in _CLAUSE.finditer(rest, clause_min)
+                       if rest[:m.start()].count("*") % 2 == 0), None)
+        if clause is None:
             break
         chunk = rest[:clause.end(1)].strip()
         if chunk:
@@ -68,7 +74,8 @@ class PersistentLLM:
     """Thin wrapper around a local Ollama server that remembers the conversation."""
 
     def __init__(self, model_name="llama3", profile: dict = None,
-                 keep_alive="30m", timeout=180, max_memory=40, options: dict = None):
+                 keep_alive="30m", timeout=180, max_memory=40, options: dict = None,
+                 clause_trigger=CLAUSE_TRIGGER, clause_min=CLAUSE_MIN):
         """
         :param model_name: the Ollama model to use (must already be pulled)
         :param profile: the personality profile (used for the system prompt)
@@ -78,6 +85,9 @@ class PersistentLLM:
         :param timeout: seconds to wait for an answer before giving up
         :param max_memory: maximum number of messages kept in memory (2 per exchange)
         :param options: extra Ollama sampling options, e.g. {"temperature": 0.7, "num_predict": 120}
+        :param clause_trigger: speak a still-unfinished sentence in pieces once it is longer than
+                               this many characters (0 = only ever speak whole sentences)
+        :param clause_min: the first piece of such a sentence is at least this many characters
         """
         self.model_name = model_name
         self.url = "http://localhost:11434/api/chat"
@@ -86,6 +96,8 @@ class PersistentLLM:
         self.timeout = timeout
         self.max_memory = max_memory
         self.options = options or {}
+        self.clause_trigger = clause_trigger
+        self.clause_min = clause_min
         self.system_prompt = (profile or {}).get("system_prompt", "")
 
         # conversation history: a list of {"role": "user"/"assistant", "content": ...}
@@ -215,7 +227,7 @@ class PersistentLLM:
                     if chunk:
                         pieces.append(chunk)
                         buffer += chunk
-                        sentences, buffer = split_sentences(buffer)
+                        sentences, buffer = split_sentences(buffer, self.clause_trigger, self.clause_min)
                         yield from sentences
 
                     if data.get("done"):
