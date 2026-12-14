@@ -255,14 +255,27 @@ def main():
 
         print("Thinking...")
 
-        t1 = time.time()                                        # timing to check speed bottlenecks in LLM   
-        response = handle(user_input, profile,llm=llm)
-        response = replace_name(response,profile)
-        print(f"[TIME] Router + LLM: {time.time() - t1:.2f}s")  # timing to check speed bottlenecks in LLM
+        t1 = time.time()                                    # timing to check speed bottlenecks
+        first_sentence = True
 
-        print(f"\n{assistant_name}: {response}\n")
-        print(f"[TIME] TOTAL: {time.time() - start_total:.2f}s\n")  # total time
-        speak(replace_nicknames_tts(response,profile),profile)
+        for sentence in handle_stream(user_input, profile, llm=llm):
+            sentence = replace_name(sentence, profile)
+
+            if first_sentence:
+                print(f"[TIME] First sentence ready after: {time.time() - t1:.2f}s")
+                print(f"\n{assistant_name}: {sentence}")
+                first_sentence = False
+            else:
+                print(sentence)
+
+            spoken = clean_for_speech(replace_nicknames_tts(sentence, profile))
+            if spoken:
+                speak(spoken, profile)
+
+        if first_sentence:                                  # the model produced nothing
+            speak("Hmm, I drew a blank on that one.", profile)
+
+        print(f"\n[TIME] TOTAL: {time.time() - start_total:.2f}s\n")
 
 if __name__ == "__main__":
     exit_code = 0
